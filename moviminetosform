@@ -1,0 +1,839 @@
+// MovimientosFormPage.tsx
+import React, { useState, useEffect, useRef, useCallback } from "react";
+import {
+  Box, Typography, TextField, MenuItem, Button, Tabs, Tab, Paper, List,
+  ListItem, ListItemText, IconButton, Chip, InputAdornment, ListItemIcon,
+  Autocomplete, Checkbox, CircularProgress, Alert
+} from "@mui/material";
+
+import DeleteIcon from "@mui/icons-material/Delete";
+import CloudUploadIcon from "@mui/icons-material/CloudUpload";
+import VisibilityIcon from "@mui/icons-material/Visibility";
+import SaveIcon from "@mui/icons-material/Save";
+import CancelIcon from "@mui/icons-material/Cancel";
+import AttachFileIcon from '@mui/icons-material/AttachFile';
+import CommuteIcon from "@mui/icons-material/Commute";
+import PersonIcon from "@mui/icons-material/Person";
+import CheckBoxOutlineBlankIcon from '@mui/icons-material/CheckBoxOutlineBlank';
+import CheckBoxIcon from '@mui/icons-material/CheckBox';
+import ArrowBackIcon from '@mui/icons-material/ArrowBack';
+
+import { useNavigate, useParams } from "react-router-dom";
+import SignaturePad from "react-signature-canvas";
+import { useAuth } from './context/AuthContext';
+
+import { useForm, Controller } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
+import { movimientoSchema } from "./schemas/validation"; 
+
+// ==================================================
+// CONFIG
+// ==================================================
+const API_BASE_URL = 'http://192.168.1.24:5000/api/v1';
+
+const normalizeDateToYmd = (value: any): string => {
+  if (!value) return '';
+  const s = String(value).trim();
+  const isoDateTime = /^(\d{4})-(\d{2})-(\d{2})T/;
+  if (isoDateTime.test(s)) return s.slice(0, 10);
+  const d = new Date(s);
+  if (!isNaN(d.getTime())) {
+    const y = d.getFullYear();
+    const m = `${d.getMonth() + 1}`.padStart(2, '0');
+    const day = `${d.getDate()}`.padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+  return '';
+};
+
+// ==================================================
+// TIPOS
+// ==================================================
+interface MaestroItem { id: string; nombre: string; label: string; }
+interface EquipoAsignado { id: number; equipoId: number; fecha: string; }
+interface OperarioAsignado { id: number; operarioId: number; }
+interface Remito { id: number; nroRemito: string; archivoBase64: string; fechaCreacion: string; usuarioCreacion: string; }
+type BaseLocation = "BASE CATRIEL" | "BASE AÑELO";
+type MovimientoEstado = "01GEN"|"02ECF"|"03EAS"|"04EJE"|"05ECO"|"06EVC"|"07PCE"|"08CAN"|"09ANU" | string;
+
+interface MovimientoFormDataLocal {
+  fecha: string;
+  movid: number | string;
+  presupuestoNombre: string;
+  clienteNombre: string;
+  asunto: string;
+  estado: MovimientoEstado;
+  clima: string;
+  actividad: string;
+  observacion: string;
+  equipos: EquipoAsignado[];
+  operarios: OperarioAsignado[];
+  remitos?: Remito[];
+  actividadCierre?: string;
+  salida?: BaseLocation;
+  llegada?: BaseLocation;
+  supervisor?: number;
+  firma?: string;
+  movId2?: string | null;
+}
+
+const estadosBase: MovimientoEstado[] = ["01GEN","02ECF","03EAS","04EJE","05ECO","06EVC","07PCE","08CAN","09ANU"];
+const bases: BaseLocation[] = ["BASE CATRIEL", "BASE AÑELO"];
+
+// ==================================================
+// Normalización robusta (retorna {id,nombre,label})
+// ==================================================
+const normalizeAndDedupe = (rawArr: any[]) => {
+  const mapped = (rawArr || []).map((it: any, idx: number) => {
+    // Para la respuesta del backend: puede venir como string simple o como objeto
+    if (typeof it === 'string') {
+      // Si viene como string simple (ListaNombres o ListaRazonSocial devuelven arrays de strings)
+      return { id: it, nombre: it, label: it };
+    }
+    
+    // Si viene como objeto, intentamos extraer los campos
+    const idCandidate = it.id ?? it.Id ?? it.codigo ?? it.codigoId ?? it.clienteId ?? it.presupuestoId ?? it.valor ?? "";
+    const nombreCandidate = it.nombre ?? it.Nombre ?? it.razonSocial ?? it.RazonSocial ?? it.descripcion ?? it.texto ?? it.display ?? "";
+    
+    const id = String(idCandidate ?? "").trim() || String(nombreCandidate ?? "").trim() || `missing_${idx}`;
+    const nombre = String(nombreCandidate ?? "").trim() || String(idCandidate ?? "").trim();
+    const label = (id && nombre && id !== nombre) ? `${id} - ${nombre}` : (nombre || id);
+    
+    return { id, nombre, label };
+  });
+
+  const deduped: MaestroItem[] = [];
+  const seen = new Set<string>();
+  for (const item of mapped) {
+    if (!seen.has(item.id)) {
+      deduped.push(item);
+      seen.add(item.id);
+    }
+  }
+  return deduped;
+};
+
+// ==================================================
+// COMPONENTES TABS (idénticos en comportamiento)
+// ==================================================
+interface RecursosTabProps {
+  formData: MovimientoFormDataLocal;
+  setFormData: React.Dispatch<React.SetStateAction<MovimientoFormDataLocal>>;
+  equiposMaestro: MaestroItem[];
+  operariosMaestro: MaestroItem[];
+}
+
+const RecursosTab: React.FC<RecursosTabProps> = ({ formData, setFormData, equiposMaestro, operariosMaestro }) => {
+  const actualizarEquipos = (selectedItems: MaestroItem[]) => {
+    const nuevosEquipos: EquipoAsignado[] = selectedItems.map(item => ({
+      id: formData.equipos.find(e => e.equipoId === Number(item.id))?.id || Date.now() + Number(item.id),
+      equipoId: Number(item.id),
+      fecha: new Date().toISOString().slice(0, 10)
+    }));
+    setFormData(prev => ({ ...prev, equipos: nuevosEquipos.filter((e, i, a) => a.findIndex(t => t.equipoId === e.equipoId) === i) }));
+  };
+
+  const actualizarOperarios = (selectedItems: MaestroItem[]) => {
+    const nuevosOperarios: OperarioAsignado[] = selectedItems.map(item => ({
+      id: formData.operarios.find(o => o.operarioId === Number(item.id))?.id || Date.now() + Number(item.id),
+      operarioId: Number(item.id)
+    }));
+    setFormData(prev => ({ ...prev, operarios: nuevosOperarios.filter((o, i, a) => a.findIndex(t => t.operarioId === o.operarioId) === i) }));
+  };
+
+  const icon = <CheckBoxOutlineBlankIcon fontSize="small" />;
+  const checkedIcon = <CheckBoxIcon fontSize="small" />;
+
+  const RecursosList: React.FC<{
+    title: string;
+    masterData: MaestroItem[];
+    assignedData: any[];
+    onUpdate: (selectedItems: MaestroItem[]) => void;
+    getName: (item: any) => string;
+    isEquipo?: boolean;
+    getAssignedId: (item: any) => number;
+  }> = ({ title, masterData, assignedData, onUpdate, getName, isEquipo = false, getAssignedId }) => {
+    const selectedOptions = masterData.filter(m => assignedData.some(a => getAssignedId(a) === Number(m.id)));
+    const handleSelectChange = (event: React.SyntheticEvent, newValues: MaestroItem[]) => onUpdate(newValues);
+    const handleSelectAll = () => onUpdate(masterData);
+
+    return (
+      <Paper sx={{ p: 2, backgroundColor: 'grey.50' }} elevation={1}>
+        <Typography sx={{ mb: 1, fontWeight: 700, borderBottom: '1px solid', borderColor: 'grey.300', pb: 0.5 }}>{title}</Typography>
+        <Box sx={{ display: "flex", gap: 1, flexDirection: 'column', mb: 1.5 }}>
+          <Autocomplete
+            multiple
+            options={masterData}
+            disableCloseOnSelect
+            getOptionLabel={option => option.label}
+            value={selectedOptions}
+            onChange={handleSelectChange}
+            isOptionEqualToValue={(option, value) => String(option.id) === String(value?.id)}
+            fullWidth size="small"
+            renderOption={(props, option, { selected }) => (
+              <li {...props} key={option.id}>
+                <Checkbox icon={icon} checkedIcon={checkedIcon} style={{ marginRight: 8 }} checked={selected} />
+                <span>{option.label}</span>
+              </li>
+            )}
+            renderInput={(params) => (
+              <TextField {...params} label={`Buscar y Seleccionar ${isEquipo ? 'Equipos' : 'Operarios'}`} placeholder="Escribe para filtrar..." variant="outlined" />
+            )}
+            renderTags={(value, getTagProps) =>
+              value.map((option, index) => (
+                <Chip {...getTagProps({ index })} variant="outlined" label={option.label} size="small" key={option.id} />
+              ))
+            }
+          />
+          <Button onClick={handleSelectAll} variant="text" size="small" color="info" sx={{ alignSelf: 'flex-start', ml: 1 }}>
+            Seleccionar todos ({masterData.length})
+          </Button>
+        </Box>
+        <List dense sx={{ maxHeight: 200, overflowY: "auto", border: '1px solid', borderColor: 'grey.300', borderRadius: 1, p: 0.5 }}>
+          {assignedData.map(item => (
+            <ListItem
+              key={item.id}
+              secondaryAction={
+                <IconButton edge="end" aria-label="eliminar" onClick={() => onUpdate(selectedOptions.filter(m => m.id !== String(getAssignedId(item))))} size="small" color="error" sx={{ p: 0.5 }}>
+                  <DeleteIcon fontSize="small" />
+                </IconButton>
+              }
+              sx={{ py: 0.5, '&:not(:last-child)': { borderBottom: '1px solid', borderColor: 'grey.200' } }}
+            >
+              <ListItemIcon sx={{ minWidth: 35, color: isEquipo ? 'info.main' : 'warning.main' }}>
+                {isEquipo ? <CommuteIcon fontSize="small" /> : <PersonIcon fontSize="small" />}
+              </ListItemIcon>
+              <ListItemText
+                primary={getName(item)}
+                primaryTypographyProps={{ style: { fontSize: "0.9rem", fontWeight: 500 } }}
+              />
+              {isEquipo && (
+                <Chip
+                  label={(item as EquipoAsignado).fecha}
+                  size="small"
+                  color="default"
+                  variant="outlined"
+                  sx={{ height: 20, fontSize: '0.7rem' }}
+                />
+              )}
+            </ListItem>
+          ))}
+        </List>
+      </Paper>
+    );
+  };
+
+  return (
+    <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" }, gap: 4 }}>
+      <RecursosList
+        title="Equipos Asignados"
+        masterData={equiposMaestro}
+        assignedData={formData.equipos}
+        onUpdate={actualizarEquipos}
+        isEquipo
+        getName={(eq: EquipoAsignado) => equiposMaestro.find(e => Number(e.id) === eq.equipoId)?.nombre || ""}
+        getAssignedId={(eq: EquipoAsignado) => eq.equipoId}
+      />
+      <RecursosList
+        title="Operarios Asignados"
+        masterData={operariosMaestro}
+        assignedData={formData.operarios}
+        onUpdate={actualizarOperarios}
+        getName={(op: OperarioAsignado) => operariosMaestro.find(o => Number(o.id) === op.operarioId)?.nombre || ""}
+        getAssignedId={(op: OperarioAsignado) => op.operarioId}
+      />
+    </Box>
+  );
+};
+
+// ==================================================
+// CierreOperativoTab (idéntico, se apoya en formData para algunos campos)
+// ==================================================
+interface CierreOperativoTabProps {
+  formData: MovimientoFormDataLocal;
+  handleChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
+  setFormData: React.Dispatch<React.SetStateAction<MovimientoFormDataLocal>>;
+  signatureRef: React.RefObject<SignaturePad | null>;
+}
+
+const CierreOperativoTab: React.FC<CierreOperativoTabProps> = ({ formData, handleChange, setFormData, signatureRef }) => {
+  const [nuevoRemito, setNuevoRemito] = useState<{ nroRemito: string; archivoBase64: string; fileName: string }>({
+    nroRemito: "", archivoBase64: "", fileName: ""
+  });
+
+  const handleRemitoChange = (e: React.ChangeEvent<HTMLInputElement>) => setNuevoRemito({ ...nuevoRemito, nroRemito: e.target.value });
+  const handleArchivoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return setNuevoRemito({ ...nuevoRemito, archivoBase64: "", fileName: "" });
+    const reader = new FileReader();
+    reader.onload = () => setNuevoRemito({ ...nuevoRemito, archivoBase64: reader.result as string, fileName: file.name });
+    reader.readAsDataURL(file);
+  };
+  const agregarRemito = () => {
+    if (!nuevoRemito.nroRemito || !nuevoRemito.archivoBase64) return;
+    const remito: Remito = {
+      id: Date.now(),
+      nroRemito: nuevoRemito.nroRemito,
+      archivoBase64: nuevoRemito.archivoBase64,
+      fechaCreacion: new Date().toISOString(),
+      usuarioCreacion: "usuario mock",
+    };
+    setFormData(prev => ({ ...prev, remitos: [...(prev.remitos || []), remito] }));
+    setNuevoRemito({ nroRemito: "", archivoBase64: "", fileName: "" });
+  };
+  const eliminarRemito = (id: number) => setFormData(prev => ({ ...prev, remitos: prev.remitos?.filter(r => r.id !== id) }));
+
+  const guardarFirma = () => {
+    if (signatureRef.current && !signatureRef.current.isEmpty()) setFormData(prev => ({ ...prev, firma: signatureRef.current!.toDataURL('image/png') }));
+  };
+  const limpiarFirma = () => {
+    if (signatureRef.current) { signatureRef.current.clear(); setFormData(prev => ({ ...prev, firma: "" })); }
+  };
+
+  return (
+    <Paper sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" }, gap: 4, p: 3 }}>
+      <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
+        <TextField label="Actividad de Cierre" name="actividadCierre" value={formData.actividadCierre || ""} onChange={handleChange} multiline rows={3} fullWidth variant="outlined" InputLabelProps={{ shrink: true }} />
+        <TextField select label="Salida" name="salida" value={formData.salida || ""} onChange={handleChange} fullWidth variant="outlined" size="small">
+          <MenuItem value="">Seleccionar...</MenuItem>
+          {bases.map(base => (<MenuItem key={base} value={base}>{base}</MenuItem>))}
+        </TextField>
+        <TextField select label="Llegada" name="llegada" value={formData.llegada || ""} onChange={handleChange} fullWidth variant="outlined" size="small">
+          <MenuItem value="">Seleccionar...</MenuItem>
+          {bases.map(base => (<MenuItem key={base} value={base}>{base}</MenuItem>))}
+        </TextField>
+        <TextField select label="Supervisor" name="supervisor" value={formData.supervisor ?? 0} onChange={(e) => handleChange(e as React.ChangeEvent<HTMLInputElement>)} fullWidth variant="outlined" size="small">
+          <MenuItem value={0}>Seleccionar...</MenuItem>
+          <MenuItem value={1}>Supervisor 1</MenuItem>
+          <MenuItem value={2}>Supervisor 2</MenuItem>
+        </TextField>
+      </Box>
+
+      <Box sx={{ display: "flex", flexDirection: "column", gap: 3 }}>
+        <Box>
+          <Typography sx={{ fontWeight: 600, mb: 1, borderBottom: '1px solid', borderColor: 'divider', pb: 0.5 }}>Remitos ({formData.remitos?.length || 0})</Typography>
+          <Box sx={{ display: "flex", gap: 1, alignItems: "center", mb: 1 }}>
+            <TextField
+              label="Nro Remito"
+              value={nuevoRemito.nroRemito}
+              onChange={handleRemitoChange}
+              size="small"
+              variant="outlined"
+              sx={{ flex: 1 }}
+              InputProps={{ startAdornment: (<InputAdornment position="start"><AttachFileIcon sx={{ color: 'grey.500' }} fontSize="small" /></InputAdornment>) }}
+            />
+            <Button variant="outlined" component="label" color="primary" size="small" sx={{ minWidth: '40px', height: '38px', p: 0 }}>
+              <CloudUploadIcon fontSize="small" />
+              <input type="file" accept=".pdf,.jpg,.jpeg,.png" hidden onChange={handleArchivoChange} />
+            </Button>
+            <Button variant="contained" onClick={agregarRemito} disabled={!nuevoRemito.nroRemito || !nuevoRemito.archivoBase64} color="success" size="small" sx={{ height: '38px' }}>
+              Añadir
+            </Button>
+          </Box>
+          {nuevoRemito.fileName && <Chip label={`Archivo: ${nuevoRemito.fileName}`} color="primary" size="small" variant="outlined" sx={{ display: 'block', mb: 1, fontWeight: 500 }} />}
+          <List dense sx={{ maxHeight: 150, overflowY: "auto", border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
+            {formData.remitos?.map(r => (
+              <ListItem key={r.id} secondaryAction={
+                <Box sx={{ display: "flex", gap: 1 }}>
+                  {r.archivoBase64 && <IconButton href={r.archivoBase64} target="_blank" rel="noopener noreferrer" size="small" sx={{ p: 0.5 }} color="primary"><VisibilityIcon fontSize="small" /></IconButton>}
+                  <IconButton edge="end" aria-label="eliminar" onClick={() => eliminarRemito(r.id)} size="small" sx={{ p: 0.5 }} color="error"><DeleteIcon fontSize="small" /></IconButton>
+                </Box>
+              } sx={{ py: 0, '&:not(:last-child)': { borderBottom: '1px solid', borderColor: 'grey.200' } }}>
+                <ListItemText
+                  primary={`${r.nroRemito} - ${normalizeDateToYmd(r.fechaCreacion)}`}
+                  secondary={`Creado por: ${r.usuarioCreacion}`}
+                  primaryTypographyProps={{ style: { fontSize: "0.85rem" } }}
+                  secondaryTypographyProps={{ style: { fontSize: "0.75rem", color: 'text.secondary' } }}
+                />
+              </ListItem>
+            ))}
+          </List>
+        </Box>
+
+        <Box sx={{ p: 1, border: "1px solid", borderColor: 'divider', borderRadius: 2, backgroundColor: 'grey.50' }}>
+          <Typography sx={{ fontWeight: 600, mb: 0.5 }}>Firma del Supervisor</Typography>
+          {formData.firma ? (
+            <Box sx={{ border: "1px solid", borderColor: 'success.main', borderRadius: 1, p: 1, backgroundColor: 'white', display: 'flex', flexDirection: 'column', alignItems: 'flex-start', width: 350, height: 120 }}>
+              <img src={formData.firma} alt="Firma Guardada" style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }} />
+              <Typography variant="caption" color="success.main" mt={1} sx={{ fontWeight: 600 }}>Firma guardada.</Typography>
+              <Button variant="outlined" onClick={limpiarFirma} color="secondary" size="small" sx={{ mt: 1 }}>Limpiar y Re-firmar</Button>
+            </Box>
+          ) : (
+            <Box sx={{ display: "flex", gap: 1 }}>
+              <SignaturePad ref={signatureRef} canvasProps={{ width: 350, height: 120, style: { border: "1px solid", borderColor: 'divider', borderRadius: 4, display: 'block', backgroundColor: 'white' } }} />
+              <Box sx={{ display: "flex", flexDirection: "column", gap: 1, justifyContent: "center" }}>
+                <Button variant="contained" onClick={limpiarFirma} color="secondary" size="small">Limpiar</Button>
+                <Button variant="contained" onClick={guardarFirma} color="primary" size="small">Guardar</Button>
+              </Box>
+            </Box>
+          )}
+        </Box>
+      </Box>
+    </Paper>
+  );
+};
+
+// ==================================================
+// COMPONENTE PRINCIPAL
+// ==================================================
+const MovimientosFormPage: React.FC = () => {
+  const navigate = useNavigate();
+  const { id } = useParams<{ id: string }>();
+  const signatureRef = useRef<SignaturePad>(null);
+
+  const { user, logout } = useAuth();
+  const token = user?.token;
+  const isEditing = Boolean(id);
+
+  const [formData, setFormData] = useState<MovimientoFormDataLocal>({
+    fecha: normalizeDateToYmd(new Date()),
+    movid: 0,
+    presupuestoNombre: "",
+    clienteNombre: "",
+    asunto: "",
+    estado: "01GEN",
+    clima: "",
+    actividad: "",
+    observacion: "",
+    equipos: [],
+    operarios: [],
+    remitos: []
+  });
+
+  const [clientesOptions, setClientesOptions] = useState<MaestroItem[]>([]);
+  const [presupuestosOptions, setPresupuestosOptions] = useState<MaestroItem[]>([]);
+  const [equiposMaestro] = useState<MaestroItem[]>([
+    { id: "1", nombre: "Camión 1", label: "1 - Camión 1" }, { id: "2", nombre: "Camión 2", label: "2 - Camión 2" }, { id: "3", nombre: "Excavadora 1", label: "3 - Excavadora 1" },
+    { id: "4", nombre: "Bomba de Lodo", label: "4 - Bomba de Lodo" }, { id: "5", nombre: "Camioneta 4x4 N°5", label: "5 - Camioneta 4x4 N°5" }, { id: "6", nombre: "Generador G300", label: "6 - Generador G300" },
+    { id: "7", nombre: "Pala Cargadora 2", label: "7 - Pala Cargadora 2" }, { id: "8", nombre: "Retroexcavadora 1", label: "8 - Retroexcavadora 1" }, { id: "9", nombre: "Equipo de Sondeo 1", label: "9 - Equipo de Sondeo 1" },
+    { id: "10", nombre: "Grua Móvil", label: "10 - Grua Móvil" }, { id: "11", nombre: "Compresor Industrial", label: "11 - Compresor Industrial" }, { id: "12", nombre: "Dumper Articulado", label: "12 - Dumper Articulado" },
+  ]);
+  const [operariosMaestro] = useState<MaestroItem[]>([
+    { id: "1", nombre: "Juan Pérez", label: "1 - Juan Pérez" }, { id: "2", nombre: "María Gómez", label: "2 - María Gómez" }, { id: "3", nombre: "Carlos Díaz", label: "3 - Carlos Díaz" },
+    { id: "4", nombre: "Ana López", label: "4 - Ana López" }, { id: "5", nombre: "Pedro Giménez", label: "5 - Pedro Giménez" }, { id: "6", nombre: "Laura Fernández", label: "6 - Laura Fernández" },
+    { id: "7", nombre: "Martín Torres", label: "7 - Martín Torres" }, { id: "8", nombre: "Sofía Ruiz", label: "8 - Sofía Ruiz" }, { id: "9", nombre: "Diego Castro", label: "9 - Diego Castro" },
+    { id: "10", nombre: "Valeria Herrera", label: "10 - Valeria Herrera" }, { id: "11", nombre: "Gabriel Núñez", label: "11 - Gabriel Núñez" }, { id: "12", nombre: "Elena Ríos", label: "12 - Elena Ríos" },
+  ]);
+
+  const [estadosOptions, setEstadosOptions] = useState<MovimientoEstado[]>(estadosBase);
+  const [tabIndex, setTabIndex] = useState(0);
+  const [isLoading, setIsLoading] = useState(isEditing);
+  const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [movId2, setMovId2] = useState<string | null>(null);
+
+  const { handleSubmit, control, reset, trigger, formState: { errors } } = useForm<any>({
+    resolver: zodResolver(movimientoSchema as any),
+    defaultValues: {
+      fecha: normalizeDateToYmd(new Date()),
+      movid: 0,
+      presupuestoNombre: "",
+      clienteNombre: "",
+      asunto: "",
+      estado: "01GEN",
+      clima: "",
+      actividad: "",
+      observacion: ""
+    }
+  });
+
+  // fetchLista robusto
+  const fetchLista = async (url: string) => {
+    if (!token) return [];
+    try {
+      const res = await fetch(url, { headers: { 'Authorization': `Bearer ${token}` } });
+
+      if (res.status === 404) {
+        console.warn(`[API] 404 Not Found: ${url}`);
+        setError(prev => prev ? prev : `Recurso no encontrado: ${url}`);
+        return [];
+      }
+      if (res.status === 401) {
+        console.warn('[API] 401 Unauthorized - token inválido o expirado');
+        logout();
+        return [];
+      }
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        console.error(`[API] Error ${res.status} -> ${url}`, txt);
+        setError(prev => prev ? prev : `Error ${res.status} cargando lista.`);
+        return [];
+      }
+
+      const json = await res.json();
+      const arr = Array.isArray(json) ? json : (Array.isArray(json?.valu) ? json.valu : (Array.isArray(json?.data) ? json.data : []));
+      const normalized = normalizeAndDedupe(arr);
+      return normalized;
+    } catch (err) {
+      console.error('Error fetch lista', url, err);
+      setError(prev => prev ? prev : `Error de conexión al backend: ${url}`);
+      return [];
+    }
+  };
+
+  useEffect(() => {
+  const loadListas = async () => {
+    if (!token) return;
+    const [clientes, presupuestos] = await Promise.all([
+      fetchLista(`${API_BASE_URL}/Cliente/ListaRazonSocial`),  // CAMBIO
+      fetchLista(`${API_BASE_URL}/Presupuesto/ListaNombres`)   // CAMBIO
+    ]);
+    console.debug('Clientes cargados:', clientes?.length, clientes?.slice(0, 6));
+    console.debug('Presupuestos cargados:', presupuestos?.length, presupuestos?.slice(0, 6));
+    setClientesOptions(clientes || []);
+    setPresupuestosOptions(presupuestos || []);
+  };
+  loadListas();
+}, [token]);
+
+// AGREGAR DESPUÉS del useEffect que carga las listas (línea ~307)
+useEffect(() => {
+  // Cuando se cargan las opciones Y ya tenemos un movimiento cargado,
+  // re-sincronizamos el formulario
+  if (formData.clienteNombre && clientesOptions.length > 0) {
+    const clienteMatch = findOptionById(clientesOptions, formData.clienteNombre);
+    if (clienteMatch) {
+      console.debug('✅ Cliente encontrado:', clienteMatch);
+    } else {
+      console.warn('⚠️ Cliente NO encontrado en opciones:', formData.clienteNombre);
+    }
+  }
+  
+  if (formData.presupuestoNombre && presupuestosOptions.length > 0) {
+    const presupuestoMatch = findOptionById(presupuestosOptions, formData.presupuestoNombre);
+    if (presupuestoMatch) {
+      console.debug('✅ Presupuesto encontrado:', presupuestoMatch);
+    } else {
+      console.warn('⚠️ Presupuesto NO encontrado en opciones:', formData.presupuestoNombre);
+    }
+  }
+}, [clientesOptions, presupuestosOptions, formData.clienteNombre, formData.presupuestoNombre]);
+
+  // cargar movimiento si editando
+  const loadMovimiento = useCallback(async () => {
+    if (!id || !token) { setIsLoading(false); return; }
+    setIsLoading(true); setError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/Movimientos/${id}`, { headers: { 'Authorization': `Bearer ${token}` } });
+      if (response.status === 401) { logout(); return; }
+      if (!response.ok) throw new Error(`Error ${response.status}: No se pudo cargar el movimiento.`);
+      const json = await response.json();
+      const rawData = Array.isArray(json?.valu) ? json.valu[0] : json.valu || json;
+
+      if (!rawData) throw new Error(`Movimiento ID ${id} no encontrado.`);
+
+      const estadoServidor = String(rawData.estado || rawData.Estado || '01GEN');
+      setEstadosOptions(prev => prev.includes(estadoServidor) ? prev : [...prev, estadoServidor]);
+
+      const loadedMovimiento: MovimientoFormDataLocal = {
+        fecha: normalizeDateToYmd(rawData.fecha || rawData.Fecha),
+        movid: rawData.movId ?? rawData.MovId ?? rawData.id ?? 0,
+        presupuestoNombre: String(rawData.presupuestoNombre ?? rawData.PresupuestoNombre ?? rawData.presupuestoId2 ?? rawData.PresupuestoId2 ?? rawData.presupuesto ?? ""),
+  clienteNombre: String(rawData.clienteNombre ?? rawData.ClienteNombre ?? rawData.clienteId2 ?? rawData.ClienteId2 ?? rawData.cliente ?? ""),
+        asunto: String(rawData.asunto ?? rawData.Asunto ?? ""),
+        estado: estadoServidor as MovimientoEstado,
+        clima: String(rawData.clima ?? rawData.Clima ?? ""),
+        actividad: String(rawData.actividad ?? rawData.Actividad ?? ""),
+        observacion: String(rawData.observacion ?? rawData.Observacion ?? ""),
+        actividadCierre: String(rawData.cierreOperativo ?? rawData.cierre ?? rawData.ActividadCierre ?? ""),
+        salida: (rawData.salida ?? rawData.Salida) as BaseLocation || undefined,
+        llegada: (rawData.llegada ?? rawData.Llegada) as BaseLocation || undefined,
+        supervisor: Number(rawData.supervisorId ?? rawData.SupervisorId ?? rawData.supervisor ?? 0),
+        firma: rawData.firmaSupervisor ?? rawData.firma ?? rawData.FirmaSupervisor ?? undefined,
+        equipos: rawData.as2RelMovimientosEquipos ?? rawData.Equipos ?? [],
+        operarios: rawData.as2RelMovimientosOperarios ?? rawData.Operarios ?? [],
+        remitos: rawData.remitos ?? rawData.Remitos ?? [],
+        movId2: rawData.movId2 ?? rawData.MovId2 ?? null
+      };
+      // DEBUG :
+console.debug('🔍 Valores cargados del servidor:');
+console.debug('  - presupuestoNombre:', loadedMovimiento.presupuestoNombre);
+console.debug('  - clienteNombre:', loadedMovimiento.clienteNombre);
+console.debug('🔍 Opciones disponibles:');
+console.debug('  - Presupuestos:', presupuestosOptions.length, presupuestosOptions.slice(0, 3));
+console.debug('  - Clientes:', clientesOptions.length, clientesOptions.slice(0, 3));
+
+      setFormData(loadedMovimiento);
+
+      reset({
+        fecha: normalizeDateToYmd(loadedMovimiento.fecha),
+        movid: loadedMovimiento.movid,
+        presupuestoNombre: loadedMovimiento.presupuestoNombre,
+        clienteNombre: loadedMovimiento.clienteNombre,
+        asunto: loadedMovimiento.asunto,
+        estado: loadedMovimiento.estado,
+        clima: loadedMovimiento.clima,
+        actividad: loadedMovimiento.actividad,
+        observacion: loadedMovimiento.observacion
+      });
+
+      if (loadedMovimiento.movId2) setMovId2(String(loadedMovimiento.movId2));
+    } catch (err) {
+      console.error('Error al cargar el movimiento:', err);
+      setError(err instanceof Error ? err.message : 'Error desconocido.');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [id, token, logout, reset]);
+
+  useEffect(() => { if (isEditing && token) loadMovimiento(); else setIsLoading(false); }, [isEditing, token, loadMovimiento]);
+
+  // simple sync changes for fields not controlled by RHF
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    const { name, value } = e.target;
+    const finalValue = name === 'movid' ? (value ? Number(value) : value) : name === 'supervisor' ? (value ? Number(value) : 0) : value;
+    setFormData(prev => ({ ...prev, [name]: finalValue }));
+  };
+
+  const findOptionById = (arr: MaestroItem[], idVal: string) => {
+  if (!idVal) return null;
+  
+  // Búsqueda exacta por id
+  let found = arr.find(x => String(x.id) === String(idVal));
+  if (found) return found;
+  
+  // Búsqueda por nombre
+  found = arr.find(x => String(x.nombre) === String(idVal));
+  if (found) return found;
+  
+  // Búsqueda por label
+  found = arr.find(x => x.label === idVal);
+  if (found) return found;
+  
+  // Búsqueda case-insensitive
+  found = arr.find(x => 
+    String(x.id).toLowerCase() === String(idVal).toLowerCase() ||
+    String(x.nombre).toLowerCase() === String(idVal).toLowerCase()
+  );
+  
+  return found || null;
+};
+
+  const onSubmit = async (values: any) => {
+  if (!token) { setError('No autenticado. Por favor, inicia sesión de nuevo.'); logout(); return; }
+  setIsSubmitting(true); setError(null);
+
+  try {
+    const valid = await trigger();
+    if (!valid) { setIsSubmitting(false); return; }
+
+    // CRÍTICO: Buscar los IDs correspondientes a los nombres seleccionados
+    const clienteObj = findOptionById(clientesOptions, values.clienteNombre);
+    const presupuestoObj = findOptionById(presupuestosOptions, values.presupuestoNombre);
+    
+    console.debug('🔍 Enviando al backend:');
+    console.debug('  - Cliente ID:', clienteObj?.id, '(desde nombre:', values.clienteNombre, ')');
+    console.debug('  - Presupuesto ID:', presupuestoObj?.id, '(desde nombre:', values.presupuestoNombre, ')');
+
+    const payload: any = {
+      Fecha: values.fecha || null,
+      MovId: isEditing ? values.movid : undefined,
+      // CAMBIO: Enviar IDs, no nombres
+      PresupuestoId: presupuestoObj?.id || null,  // ID del presupuesto
+      ClienteId: clienteObj?.id || null,          // ID del cliente
+      Asunto: values.asunto || null,
+      Estado: values.estado || null,
+      Clima: values.clima || null,
+      Actividad: values.actividad || null,
+      Observacion: values.observacion || null,
+      ActividadCierre: formData.actividadCierre || null,
+      Salida: formData.salida || null,
+      Llegada: formData.llegada || null,
+      SupervisorId: (formData.supervisor && formData.supervisor !== 0) ? formData.supervisor : null,
+      FirmaSupervisor: formData.firma || null,
+      as2RelMovimientosEquipos: formData.equipos || [],
+      as2RelMovimientosOperarios: formData.operarios || [],
+      Remitos: formData.remitos || []
+    };
+
+    if (!isEditing) delete payload.MovId;
+
+    console.debug('📤 Payload completo:', payload);
+
+    const url = isEditing ? `${API_BASE_URL}/Movimientos/${movId2 ?? values.movid}` : `${API_BASE_URL}/Movimientos`;
+
+    const response = await fetch(url, {
+      method: isEditing ? 'PUT' : 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`
+      },
+      body: JSON.stringify(payload)
+    });
+
+    if (response.status === 401) { logout(); return; }
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw new Error(`Error ${response.status} guardando movimiento. ${body}`);
+    }
+
+    setIsSubmitting(false);
+    navigate('/movimientos');
+  } catch (err) {
+    console.error('Error guardando movimiento:', err);
+    setError(err instanceof Error ? err.message : 'Error desconocido al guardar.');
+    setIsSubmitting(false);
+  }
+};
+
+  if (!token && isEditing) return <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '80vh' }}><Alert severity="warning">Sesión expirada. Por favor, inicia sesión de nuevo.</Alert></Box>;
+  if (isLoading) return <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '80vh' }}><CircularProgress size={60} sx={{ mr: 2 }}/><Typography variant="h6">Cargando Movimiento...</Typography></Box>;
+
+  return (
+    <Box sx={{ minHeight: "100vh", p: 4, backgroundColor: 'grey.100' }}>
+      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 3, pb: 1, borderBottom: '2px solid', borderColor: 'primary.light' }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <IconButton onClick={() => navigate('/movimientos')} color="primary" sx={{ p: 0 }}><ArrowBackIcon /></IconButton>
+          <Typography variant="h5" sx={{ fontWeight: 700, mr: 2 }}>{isEditing ? `Editar Movimiento ID: ${id}` : "Nuevo Movimiento"}</Typography>
+        </Box>
+        <Box sx={{ display: "flex", gap: 2 }}>
+          <Button variant="contained" color="primary" onClick={handleSubmit(onSubmit)} startIcon={<SaveIcon />} sx={{ fontWeight: 600, px: 3, py: 1 }} disabled={isSubmitting}>{isSubmitting ? 'Guardando...' : 'Guardar'}</Button>
+          <Button variant="outlined" color="secondary" onClick={() => navigate("/movimientos")} startIcon={<CancelIcon />} sx={{ fontWeight: 600, px: 3, py: 1 }}>Cancelar</Button>
+        </Box>
+      </Box>
+
+      {error && <Alert severity="error" sx={{ mb: 3 }}>{error}</Alert>}
+
+      <Paper elevation={3} sx={{ p: 3, mb: 4, backgroundColor: 'white' }}>
+        <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 2 }}>
+          <Controller
+            name="fecha"
+            control={control}
+            render={({ field }) => (
+              <TextField {...field} label="Fecha" type="date" size="small" variant="outlined" fullWidth InputLabelProps={{ shrink: true }} error={!!(errors as any).fecha} helperText={(errors as any).fecha?.message ?? ""} />
+            )}
+          />
+
+          <Controller
+            name="movid"
+            control={control}
+            render={({ field }) => (
+              <TextField
+                label="MovId"
+                type="number"
+                size="small"
+                variant="outlined"
+                fullWidth
+                InputLabelProps={{ shrink: true }}
+                error={!!(errors as any).movid}
+                helperText={(errors as any).movid?.message ?? ""}
+                value={field.value ?? ""}
+                onChange={(e) => { const v = e.target.value; field.onChange(v === "" ? "" : Number(v)); setFormData(prev => ({ ...prev, movid: v === "" ? "" : Number(v) })); }}
+              />
+            )}
+          />
+
+          {/* Presupuesto */}
+          <Controller
+            name="presupuestoNombre"
+            control={control}
+            render={({ field }) => {
+              const currentId = String(field.value ?? "");
+              const matched = findOptionById(presupuestosOptions, currentId);
+              const fallback = currentId ? { id: currentId, nombre: currentId, label: currentId } : null;
+              const valueObj = matched || fallback || null;
+              return (
+                <Autocomplete
+                  options={presupuestosOptions}
+                  getOptionLabel={(opt: any) => opt?.label ?? opt?.nombre ?? String(opt ?? "")}
+                  isOptionEqualToValue={(opt: any, val: any) => String(opt?.id) === String(val?.id ?? val)}
+                  value={valueObj as any}
+                  onChange={(_, newVal) => {
+                    const idVal = newVal ? String(newVal.id ?? newVal) : "";
+                    field.onChange(idVal);
+                    setFormData(prev => ({ ...prev, presupuestoNombre: idVal }));
+                  }}
+                  renderOption={(props, option) => (<li {...props} key={String(option.id)}>{option.label}</li>)}
+                  renderInput={(params) => (
+                    <TextField
+                      {...params}
+                      label="Presupuesto"
+                      size="small"
+                      variant="outlined"
+                      InputLabelProps={{ shrink: true }}
+                      error={!!(errors as any).presupuestoNombre}
+                      helperText={(errors as any).presupuestoNombre?.message ?? (presupuestosOptions.length === 0 ? 'No hay presupuestos cargados' : '')}
+                    />
+                  )}
+                />
+              );
+            }}
+          />
+
+          {/* Cliente */}
+          <Controller
+            name="clienteNombre"
+            control={control}
+            render={({ field }) => {
+              const currentId = String(field.value ?? "");
+              const matched = findOptionById(clientesOptions, currentId);
+              const fallback = currentId ? { id: currentId, nombre: currentId, label: currentId } : null;
+              const valueObj = matched || fallback || null;
+              return (
+                <Autocomplete
+                  options={clientesOptions}
+                  getOptionLabel={(opt: any) => opt?.label ?? opt?.nombre ?? String(opt ?? "")}
+                  isOptionEqualToValue={(opt: any, val: any) => String(opt?.id) === String(val?.id ?? val)}
+                  value={valueObj as any}
+                  onChange={(_, newVal) => {
+                    const idVal = newVal ? String(newVal.id ?? newVal) : "";
+                    field.onChange(idVal);
+                    setFormData(prev => ({ ...prev, clienteNombre: idVal }));
+                  }}
+                  renderOption={(props, option) => (<li {...props} key={String(option.id)}>{option.label}</li>)}
+                  renderInput={(params) => (
+                    <TextField
+                      {...params}
+                      label="Cliente"
+                      size="small"
+                      variant="outlined"
+                      InputLabelProps={{ shrink: true }}
+                      error={!!(errors as any).clienteNombre}
+                      helperText={(errors as any).clienteNombre?.message ?? (clientesOptions.length === 0 ? 'No hay clientes cargados' : '')}
+                    />
+                  )}
+                />
+              );
+            }}
+          />
+
+          <Controller name="asunto" control={control} render={({ field }) => (
+            <TextField {...field} label="Asunto" size="small" variant="outlined" fullWidth InputLabelProps={{ shrink: true }} error={!!(errors as any).asunto} helperText={(errors as any).asunto?.message ?? ""} onChange={(e)=>{ field.onChange(e.target.value); setFormData(prev=>({...prev, asunto: e.target.value})); }} />
+          )} />
+
+          <Controller name="estado" control={control} render={({ field }) => (
+            <TextField select label="Estado" size="small" variant="outlined" fullWidth InputLabelProps={{ shrink: true }} value={field.value} onChange={(e) => { field.onChange(e.target.value); setFormData(prev=>({...prev, estado: e.target.value})); }}>
+              {estadosOptions.map(e => (<MenuItem key={e} value={e}>{e}</MenuItem>))}
+            </TextField>
+          )} />
+
+          <Controller name="clima" control={control} render={({ field }) => (
+            <TextField {...field} label="Clima" size="small" variant="outlined" fullWidth InputLabelProps={{ shrink: true }} error={!!(errors as any).clima} helperText={(errors as any).clima?.message ?? ""} onChange={(e)=>{ field.onChange(e.target.value); setFormData(prev=>({...prev, clima: e.target.value})); }} />
+          )} />
+
+          <Controller name="actividad" control={control} render={({ field }) => (
+            <TextField {...field} label="Actividad" size="small" variant="outlined" fullWidth InputLabelProps={{ shrink: true }} error={!!(errors as any).actividad} helperText={(errors as any).actividad?.message ?? ""} onChange={(e)=>{ field.onChange(e.target.value); setFormData(prev=>({...prev, actividad: e.target.value})); }} />
+          )} />
+
+          <Controller name="observacion" control={control} render={({ field }) => (
+            <TextField {...field} label="Observación" multiline rows={4} fullWidth variant="outlined" InputLabelProps={{ shrink: true }} error={!!(errors as any).observacion} helperText={(errors as any).observacion?.message ?? ""} onChange={(e)=>{ field.onChange(e.target.value); setFormData(prev=>({...prev, observacion: e.target.value})); }} />
+          )} />
+
+        </Box>
+      </Paper>
+
+      <Box sx={{ mt: 4 }}>
+        <Tabs value={tabIndex} onChange={(e,val)=>setTabIndex(val)} sx={{ "& .MuiTabs-indicator": { display: "none" }, "& .MuiTab-root": { textTransform:'none', borderRadius:'6px 6px 0 0', mr:0.5, border:'1px solid', borderColor:'grey.300', borderBottom:'none', backgroundColor:'grey.200' }, "& .Mui-selected": { backgroundColor:'primary.main', color:'#fff !important', fontWeight:600, borderColor:'primary.main', boxShadow:'0 -2px 5px rgba(0,0,0,0.1)' } }}>
+          <Tab label="Recursos"/>
+          <Tab label="Cierre Operativo"/>
+        </Tabs>
+        <Paper elevation={3} sx={{ pt:3, pb:4, px:3, minHeight:300, borderRadius:'0 6px 6px 6px', borderTop: tabIndex===0?'2px solid primary.main':'1px solid grey.300', mt:'-1px' }}>
+          {tabIndex===0 && <RecursosTab formData={formData} setFormData={setFormData} equiposMaestro={equiposMaestro} operariosMaestro={operariosMaestro} />}
+          {tabIndex===1 && <CierreOperativoTab formData={formData} handleChange={handleChange} setFormData={setFormData} signatureRef={signatureRef} />}
+        </Paper>
+      </Box>
+    </Box>
+  );
+};
+
+export default MovimientosFormPage;
